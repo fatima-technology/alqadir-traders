@@ -2265,6 +2265,42 @@ html body.game-theme.game-day textarea{ background:rgba(255,255,255,.70) !import
   html body #bookerLedger .filter-box input[type=date]{ padding:4px 4px !important; font-size:12px !important; }
 }
 </style>
+<style id="fast-print-style">
+/* FAST PRINT: blur / glow / shadow / animation print me band — ye printer ke liye poore page ko
+   bari tasveer bana dete hain, jis se Ctrl+P aur printing dono slow hote hain. Screen par koi farq nahi. */
+@media print{
+  *, *::before, *::after{
+    backdrop-filter:none !important; -webkit-backdrop-filter:none !important;
+    filter:none !important; text-shadow:none !important; box-shadow:none !important;
+    animation:none !important; transition:none !important;
+  }
+  #gameBgPhotos, .gl-photo, canvas, video, iframe, #installAppBtn, .ia-help, #bookerCautionModal{display:none !important;}
+  .card, .print-date-bar, .summary-card .card{background:#fff !important;}
+}
+</style>
+<style id="urdu-names-style">
+.urdu-name{font-family:'Jameel Noori Nastaleeq','Noori Nastaleeq','Alvi Nastaleeq','Noto Nastaliq Urdu','Urdu Typesetting',serif !important;font-size:15px;font-weight:700;line-height:2.1;display:inline-block;direction:rtl;unicode-bidi:isolate;white-space:nowrap;}
+.urdu-wrap{white-space:nowrap;margin-left:18px;font-weight:700;display:inline-block;}
+.urdu-wrap .urdu-name{vertical-align:middle;}
+@media screen and (max-width:768px){ .urdu-name{font-size:13px;} }
+@media print{
+  #dashboard .table-responsive{overflow:visible !important;width:100% !important;max-width:100% !important;}
+  #dashBookerMainTable{width:100% !important;max-width:100% !important;table-layout:fixed !important;}
+  #dashBookerMainTable th, #dashBookerMainTable td{padding:4px 6px !important;font-size:10.5px !important;white-space:nowrap !important;overflow:hidden !important;}
+  /* column ki chaurai: Booker Name ko zyada, numbers ko munasib */
+  #dashBookerMainTable th:nth-child(1), #dashBookerMainTable td:nth-child(1){width:6% !important;}
+  #dashBookerMainTable th:nth-child(2), #dashBookerMainTable td:nth-child(2){width:29% !important;}
+  #dashBookerMainTable th:nth-child(3), #dashBookerMainTable td:nth-child(3){width:10% !important;}
+  #dashBookerMainTable th:nth-child(4), #dashBookerMainTable td:nth-child(4){width:10% !important;}
+  #dashBookerMainTable th{white-space:normal !important;line-height:1.25 !important;}
+  #dashBookerMainTable th:nth-child(5), #dashBookerMainTable td:nth-child(5){width:15% !important;}
+  #dashBookerMainTable th:nth-child(6), #dashBookerMainTable td:nth-child(6){width:15% !important;}
+  #dashBookerMainTable th:nth-child(7), #dashBookerMainTable td:nth-child(7){width:15% !important;}
+  /* English aur Urdu aik hi line me aamne saamne */
+  #dashBookerMainTable .urdu-wrap{display:inline-block !important;margin-left:10px !important;white-space:nowrap !important;vertical-align:middle !important;}
+  #dashBookerMainTable .urdu-name{font-size:12.5px !important;line-height:1.5 !important;white-space:nowrap !important;}
+}
+</style>
 <style id="day-credit-report-style">
 #dayReport .dr-note{margin:0 0 12px;padding:9px 12px;border-left:4px solid #d1121d;border-radius:8px;background:rgba(255,245,245,.9);color:#222;font-size:13px;font-weight:600;line-height:1.6;}
 #dayReport .dr-note:empty{display:none;}
@@ -2430,7 +2466,7 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
             <button class="btn-login" onclick="attemptLogin()">Sign In To Ledger</button>
             <div id="loginErrorMessage" class="login-error-message" role="alert"></div>
             <div class="dev-footer-credits">
-                Developed & Designed by <strong>ADNAN</strong> | Lead Software Developer<br><span style="font-size:10px;opacity:.6;letter-spacing:1px;">VERSION v25.10.2026-C</span>
+                Developed & Designed by <strong>ADNAN</strong> | Lead Software Developer<br><span style="font-size:10px;opacity:.6;letter-spacing:1px;">VERSION v03.11.2026-D</span>
             </div>
         </div>
     </div>
@@ -3574,6 +3610,106 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
             return changed;
         }
 
+        /* ================= URDU BOOKER NAMES =================
+           Booker ka naam khud Urdu me: pehle Admin ka set kiya naam (Firebase: pos_booker_urdu_names),
+           phir mashhoor naamon ki list, warna Roman se Urdu harf-ba-harf. */
+        const URDU_NAME_DICT = {
+            ARSALAN:'ارسلان', INAAM:'انعام', INAM:'انعام', KASHIF:'کاشف', NADEEM:'ندیم', RIZWAN:'رضوان', TALHA:'طلحہ', WAQAS:'وقاص', ZEESHAN:'ذیشان',
+            COMPANY:'کمپنی', OUTSTATION:'آؤٹ اسٹیشن', STAFF:'اسٹاف', OFFICE:'آفس', UNASSIGNED:'غیر مختص', ALL:'تمام',
+            MUHAMMAD:'محمد', MOHAMMAD:'محمد', MUHAMMED:'محمد', M:'محمد', ALI:'علی', AHMED:'احمد', AHMAD:'احمد', USMAN:'عثمان', BILAL:'بلال', HAMZA:'حمزہ',
+            IMRAN:'عمران', ASIF:'آصف', SHAHID:'شاہد', ZUBAIR:'زبیر', FAISAL:'فیصل', ADNAN:'عدنان', UMAR:'عمر', UMER:'عمر', HASSAN:'حسن', HASAN:'حسن',
+            HUSSAIN:'حسین', HUSAIN:'حسین', ABDULLAH:'عبداللہ', JUNAID:'جنید', SAAD:'سعد', FAHAD:'فہد', DANISH:'دانش', KAMRAN:'کامران', IRFAN:'عرفان',
+            NAVEED:'نوید', SAJID:'ساجد', MAJID:'ماجد', TARIQ:'طارق', JAVED:'جاوید', JAVAID:'جاوید', KHALID:'خالد', WASEEM:'وسیم', NAEEM:'نعیم', SALEEM:'سلیم',
+            ASLAM:'اسلم', AKRAM:'اکرم', SHAHZAD:'شہزاد', SHEHZAD:'شہزاد', NOUMAN:'نعمان', NOMAN:'نعمان', MUBASHIR:'مبشر', SOHAIL:'سہیل', SUHAIL:'سہیل',
+            TAHIR:'طاہر', YASIR:'یاسر', ZAHID:'زاہد', ARIF:'عارف', ATIF:'عاطف', BABAR:'بابر', HAIDER:'حیدر', JAMIL:'جمیل', JAMEEL:'جمیل', QASIM:'قاسم',
+            RASHID:'راشد', SAMI:'سمیع', SHOAIB:'شعیب', WAHEED:'وحید', ZAFAR:'ظفر', ABID:'عابد', AMIR:'عامر', AAMIR:'عامر', ANWAR:'انور', AZHAR:'اظہر',
+            EHSAN:'احسان', IHSAN:'احسان', FARHAN:'فرحان', GHULAM:'غلام', HAFEEZ:'حفیظ', IQBAL:'اقبال', JAHANGIR:'جہانگیر', KASHAN:'کاشان', LUQMAN:'لقمان',
+            MOHSIN:'محسن', NASIR:'ناصر', QAISER:'قیصر', RAZA:'رضا', REHAN:'ریحان', RAYHAN:'ریحان', SAQIB:'ثاقب', SHAKEEL:'شکیل', SHARJEEL:'شرجیل',
+            TANVEER:'تنویر', TANVIR:'تنویر', UMAIR:'عمیر', WAJID:'واجد', YOUSAF:'یوسف', YOUSUF:'یوسف', YUSUF:'یوسف', ZAIN:'زین', ZAHEER:'ظہیر',
+            ASAD:'اسد', AWAIS:'اویس', OWAIS:'اویس', AYAZ:'ایاز', HAMID:'حامد', IBRAHIM:'ابراہیم', ISMAIL:'اسماعیل', ISHAQ:'اسحاق', MUSTAFA:'مصطفیٰ',
+            NAWAZ:'نواز', RIAZ:'ریاض', SARFRAZ:'سرفراز', SHAFIQ:'شفیق', WAQAR:'وقار', ABBAS:'عباس', AFZAL:'افضل', ANSAR:'انصار', ARSHAD:'ارشد',
+            AZEEM:'عظیم', FAROOQ:'فاروق', GHAFOOR:'غفور', HABIB:'حبیب', HANIF:'حنیف', IJAZ:'اعجاز', EJAZ:'اعجاز', KHURRAM:'خرم', MANSOOR:'منصور',
+            MUNIR:'منیر', MUNEER:'منیر', NADIR:'نادر', NOOR:'نور', QADIR:'قادر', RAFIQ:'رفیق', RAHEEL:'راحیل', RAMZAN:'رمضان', SAEED:'سعید',
+            SALMAN:'سلمان', SHAN:'شان', SHAHBAZ:'شہباز', SHAFQAT:'شفقت', SULTAN:'سلطان', TAYYAB:'طیب', TAIMOOR:'تیمور', USAMA:'اسامہ', OSAMA:'اسامہ',
+            WALEED:'ولید', YAQOOB:'یعقوب', ZAKIR:'ذاکر', ZEESHAAN:'ذیشان', AQIB:'عاقب', ATTA:'عطا', AWAN:'اعوان', BASHIR:'بشیر', DILAWAR:'دلاور',
+            FAIZ:'فیض', FAIZAN:'فیضان', GULZAR:'گلزار', HAMMAD:'حماد', HARIS:'حارث', IRSHAD:'ارشاد', ISRAR:'اسرار', JAWAD:'جواد', MOIZ:'معیز',
+            MUZAMMIL:'مزمل', NABEEL:'نبیل', NAUMAN:'نعمان', RAUF:'رؤف', SAJJAD:'سجاد', SHAHZAIB:'شاہزیب', SHAHZEB:'شاہزیب', SOBAN:'ثوبان', TALAL:'طلال',
+            UZAIR:'عزیر', WAHAB:'وہاب', ZOHAIB:'زوہیب', ZUBAIRR:'زبیر', KHAN:'خان', SHAH:'شاہ', BHAI:'بھائی', SAHAB:'صاحب', SAB:'صاحب', CHAUDHRY:'چوہدری',
+            MALIK:'ملک', RANA:'رانا', SHEIKH:'شیخ', BUTT:'بٹ', MIRZA:'مرزا', SYED:'سید', QURESHI:'قریشی', ANSARI:'انصاری', RAJPUT:'راجپوت',
+            SALES:'سیلز', MAN:'مین', NEW:'نیو', OLD:'اولڈ', CITY:'سٹی', MARKET:'مارکیٹ', ROAD:'روڈ', TOWN:'ٹاؤن', COLONY:'کالونی', BAZAR:'بازار', BAZAAR:'بازار',
+            STORE:'اسٹور', SHOP:'شاپ', COUNTER:'کاؤنٹر', CASH:'کیش', CREDIT:'کریڈٹ', DIRECT:'ڈائریکٹ', DISTRIBUTOR:'ڈسٹری بیوٹر', ROUTE:'روٹ', AREA:'ایریا',
+            GOHAR:'گوہر', MUDASSAR:'مدثر', MUDASSIR:'مدثر', ZULFIQAR:'ذوالفقار', EHTISHAM:'احتشام', UZMA:'عظمیٰ', SHERAZ:'شیراز', DILSHAD:'دلشاد', KALEEM:'کلیم',
+            ANEES:'انیس', TAUSEEF:'توصیف', SHAKOOR:'شکور', BOOKER:'بکر', MUKHTAR:'مختار', NAZAR:'نذر', AKHTAR:'اختر', ASHRAF:'اشرف', ASGHAR:'اصغر', AKBAR:'اکبر', SAFDAR:'صفدر', ZAKA:'ذکا', AMJAD:'امجد', SHAUKAT:'شوکت', NADIM:'ندیم', WASIM:'وسیم', SALIM:'سلیم', NAIM:'نعیم', RAFI:'رفیع', SHAFI:'شفیع', NASEEM:'نسیم', HAKEEM:'حکیم', FAHEEM:'فہیم', AZAM:'اعظم', ALAM:'عالم', ADIL:'عادل', AQEEL:'عقیل', KHALIL:'خلیل', KHALEEL:'خلیل', JALIL:'جلیل', JALEEL:'جلیل'
+        };
+        /* Roman -> Urdu (andaze se) — sirf us waqt jab naam list me na ho */
+        function romanToUrduWord(w) {
+            w = String(w || '').toLowerCase().replace(/[^a-z]/g, '');
+            if (!w) return '';
+            const MULTI = [['kh','خ'],['gh','غ'],['sh','ش'],['ch','چ'],['zh','ژ'],['th','تھ'],['ph','پھ'],['bh','بھ'],['dh','دھ'],['jh','جھ'],['kh','خ']];
+            const ONE = { b:'ب', p:'پ', t:'ت', d:'د', r:'ر', z:'ز', s:'س', f:'ف', q:'ق', k:'ک', g:'گ', l:'ل', m:'م', n:'ن', h:'ہ', j:'ج', c:'ک', x:'کس', v:'و', w:'و', y:'ی' };
+            let out = '', i = 0;
+            const vowel = ch => 'aeiou'.includes(ch);
+            while (i < w.length) {
+                const rest = w.slice(i), first = i === 0, two = rest.slice(0, 2), last = i + 1 >= w.length;
+                // vowels
+                if (vowel(rest[0])) {
+                    let run = rest.match(/^[aeiou]+/)[0], seg;
+                    const end = i + run.length >= w.length;
+                    if (first) {
+                        if (run === 'aa') seg = 'آ';
+                        else if (run[0] === 'a' && run.length === 1) seg = 'ا';
+                        else if (run === 'ai' || run === 'ay') seg = 'اے';
+                        else if (run === 'au' || run === 'ao') seg = 'او';
+                        else if (run === 'ee' || run === 'i' || run === 'e') seg = run === 'ee' ? 'ای' : 'ا';
+                        else if (run === 'oo' || run === 'u' || run === 'o' || run === 'ou') seg = run === 'u' ? 'ا' : 'او';
+                        else seg = 'ا';
+                    } else if (end) {
+                        seg = (run === 'a' || run === 'ah') ? 'ہ' : (run === 'aa') ? 'ا' : (run === 'e' || run === 'ay' || run === 'ai') ? 'ے' : (run === 'i' || run === 'ee' || run === 'ie') ? 'ی' : (run === 'o' || run === 'oo' || run === 'u' || run === 'ou') ? 'و' : 'ا';
+                    } else {
+                        const tail = w.slice(i + run.length);
+                        const lastSyl = /^[^aeiou]{1,2}$/.test(tail);   /* aakhri syllable ka 'a' lamba: Sheraz, Dilshad, Rizwan */
+                        seg = (run === 'a' && lastSyl) ? 'ا' : (run === 'a' || run === 'i' || run === 'u') ? '' : (run === 'aa') ? 'ا' : (run === 'ee' || run === 'ei' || run === 'ie' || run === 'e') ? 'ی' : (run === 'oo' || run === 'o' || run === 'ou' || run === 'au' || run === 'ao') ? 'و' : (run === 'ai' || run === 'ay') ? 'ی' : (run === 'ia' || run === 'iya') ? 'یا' : (run === 'ua') ? 'وا' : 'ا';
+                    }
+                    out += seg; i += run.length; continue;
+                }
+                const m = MULTI.find(([k]) => two === k);
+                if (m) { out += m[1]; i += 2; continue; }
+                if (rest[0] === rest[1] && !vowel(rest[0])) { i += 1; continue; }   // double consonant -> one
+                if (rest[0] === 'h' && last) { out += 'ہ'; i++; continue; }
+                if (rest[0] === 'y' && first) { out += 'ی'; i++; continue; }
+                out += ONE[rest[0]] || ''; i++;
+            }
+            return out;
+        }
+        function urduWord(w) {
+            const key = String(w || '').toUpperCase().replace(/[^A-Z]/g, '');
+            if (!key) return String(w || '');
+            return URDU_NAME_DICT[key] || romanToUrduWord(key);
+        }
+        let __urduNameOverrides = (() => { try { return JSON.parse(localStorage.getItem('alqadir_urdu_names_v1') || '{}') || {}; } catch (_) { return {}; } })();
+        function urduBookerKey(name) { return String(name || '').trim().replace(/\s+/g, ' ').toUpperCase(); }
+        function getUrduName(name) {
+            const k = urduBookerKey(name);
+            if (!k) return '';
+            if (__urduNameOverrides[presenceKey(k)]) return __urduNameOverrides[presenceKey(k)];
+            if (/^[A-Z]+$/.test(k) && URDU_NAME_DICT[k]) return URDU_NAME_DICT[k];
+            return k.split(/[\s._\-\/]+/).filter(Boolean).map(p => /^\d+$/.test(p) ? p : urduWord(p)).join(' ');
+        }
+
+        /* Admin: Urdu naam click kar ke badal sakta hai (sab devices par Firebase se) */
+        async function editUrduBookerName(name) {
+            if (!currentUser || String(currentUser.role || '').toLowerCase() !== 'admin') return;
+            const cur = getUrduName(name);
+            const v = prompt(`"${name}" ka Urdu naam likhein:\n(khaali chhod kar OK = system wala auto naam)`, cur);
+            if (v === null) return;
+            const k = presenceKey(urduBookerKey(name)), val = v.trim();
+            if (val) __urduNameOverrides[k] = val; else delete __urduNameOverrides[k];
+            try { localStorage.setItem('alqadir_urdu_names_v1', JSON.stringify(__urduNameOverrides)); } catch (_) {}
+            try { renderDashboard(); } catch (_) {}
+            try { await (val ? db.ref('pos_booker_urdu_names/' + k).set(val) : db.ref('pos_booker_urdu_names/' + k).remove()); }
+            catch (e) { alert('Firebase par save nahi hua (internet / Rules check karein). Sirf is device par badla hai.'); }
+        }
+
         const DEFAULT_USERS = [
             { username: "admin", password: "h1$1xwumjq15pg4$c8e7b5a815291c65458abd894e5eadd724dc00b650c49b2442628101cc269944", role: "admin", bookerName: "ALL", allowedDashBookers: [], allowedShops: [], isOnline: false, lastActive: "-" }
         ];
@@ -4147,6 +4283,13 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             const local = safeLocalGet(LOCAL_USERS_KEY);
             if (local) USERS_DATABASE = local;
             populateEntryBookersDropdown();
+        });
+
+        db.ref('pos_booker_urdu_names').on('value', snapshot => {
+            const val = (snapshot && snapshot.val) ? snapshot.val() : null;
+            __urduNameOverrides = val || {};
+            try { localStorage.setItem('alqadir_urdu_names_v1', JSON.stringify(__urduNameOverrides)); } catch (_) {}
+            try { if (document.getElementById('dashboard')?.classList.contains('active')) renderDashboard(); } catch (_) {}
         });
 
         db.ref('pos_booker_filter_setting').on('value', snapshot => {
@@ -5281,7 +5424,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
                 rows.push(`<tr>
                     <td class="text-center">${sno++}</td>
-                    <td class="text-left"><strong>${bName}</strong></td>
+                    <td class="text-left"><strong>${bName}</strong> <span class="urdu-wrap"${currentUser && String(currentUser.role || '').toLowerCase() === 'admin' ? ` onclick="editUrduBookerName(${String(JSON.stringify(bName)).replace(/"/g, '&quot;')})" title="Click kar ke Urdu naam badlein" style="cursor:pointer;"` : ''}>(<span class="urdu-name" dir="rtl" lang="ur">${getUrduName(bName)}</span>)</span></td>
                     <td class="text-center">${data.shops.size}</td>
                     <td class="text-center">${creditShops}</td>
                     <td class="text-right">${data.totalCredit.toLocaleString()}</td>
@@ -7621,6 +7764,12 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 const table = el ? (el.tagName === 'TABLE' ? el : el.closest('table')) : null;
                 if (!table) { alert('Report table not found.'); return; }
                 const clean = getExportTable(table);
+                /* PDF ka font Urdu nahi likh sakta — Urdu column PDF me nahi (Print aur Excel me hai) */
+                try {
+                    const hr = clean.querySelector('thead tr');
+                    const ui = hr ? Array.from(hr.children).findIndex(c => c.classList.contains('urdu-col')) : -1;
+                    if (ui >= 0) clean.querySelectorAll('tr').forEach(tr => { const c = tr.children[ui]; if (c && tr.children.length === hr.children.length) c.remove(); });
+                } catch (_) {}
                 const cellText = c => (c.textContent || '').replace(/\s+/g, ' ').trim();
                 const headTr = clean.querySelector('thead tr');
                 const header = headTr ? Array.from(headTr.querySelectorAll('th,td')).map(cellText) : [];
