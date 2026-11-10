@@ -8580,5 +8580,20 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
   };
 })();
 </script>
+
+<style id="mobile-date-visibility-only">
+@media screen and (max-width: 768px) {
+  .print-date-bar {
+    display: flex !important;
+    flex-wrap: wrap !important;
+  }
+  .print-date-bar > div {
+    min-width: 0 !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: normal !important;
+  }
+}
+</style>
 </body>
 </html>
