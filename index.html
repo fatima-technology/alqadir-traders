@@ -978,6 +978,7 @@ body.shop-login-view #ledger .summary-card { display:block !important; }
 body.shop-login-view #ledger .summary-card .card:first-child { display:block !important; width:100% !important; }
 body.shop-login-view #ledger .table-responsive { position:absolute !important; left:-100000px !important; top:0 !important; width:900px !important; height:1px !important; overflow:hidden !important; }
 body.shop-login-view #ledger .ledger-filter-bar button[onclick*="downloadCurrentTablePDF"] { display:inline-block !important; min-height:48px !important; font-weight:800 !important; }
+
 </style>
 
 <style id="mobile-shop-name-column-fix">
@@ -2383,6 +2384,23 @@ html body .bc-overlay select option:checked{background:#1d4ed8 !important;color:
 /* While the 🔍 button is being dragged: no browser scroll / pull-to-refresh */
 html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !important; touch-action:none !important; }
 </style>
+
+<style id="targeted-report-print-fix">
+/* Targeted print correction: render only the active report and prevent clipping/misaligned columns. */
+@media print {
+  body.alqadir-print-active .tab-content:not(.active) { display:none !important; visibility:hidden !important; }
+  body.alqadir-print-active .tab-content.active { display:block !important; visibility:visible !important; position:static !important; transform:none !important; overflow:visible !important; width:100% !important; max-width:100% !important; }
+  body.alqadir-print-active .tab-content.active table { width:100% !important; max-width:100% !important; min-width:0 !important; table-layout:auto !important; border-collapse:collapse !important; }
+  body.alqadir-print-active .tab-content.active table th,
+  body.alqadir-print-active .tab-content.active table td { overflow:visible !important; text-overflow:clip !important; white-space:normal !important; word-break:normal !important; overflow-wrap:anywhere !important; vertical-align:top !important; }
+  body.alqadir-print-active .tab-content.active .table-responsive,
+  body.alqadir-print-active .tab-content.active [style*="overflow:auto"],
+  body.alqadir-print-active .tab-content.active [style*="overflow-x:auto"] { overflow:visible !important; max-width:100% !important; }
+  body.alqadir-print-active .tab-content.active thead { display:table-header-group !important; }
+  body.alqadir-print-active .tab-content.active tr { break-inside:avoid !important; page-break-inside:avoid !important; }
+}
+</style>
+
 </head>
 
 <body class="game-theme">
@@ -2597,7 +2615,7 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
             <button class="tab-btn admin-only users-tab" id="tabUsersBtn" onclick="openTab('users', this)">⚙️ User Management & Activity</button>
             <button class="tab-btn admin-only backup-tab" id="tabBackupBtn" onclick="openTab('backup', this)">💾 Backup & Restore</button>
             <button class="tab-btn admin-only" id="tabCompanyProfileBtn" onclick="openTab('companyProfile', this)">🏢 Company Profile</button>
-            <button class="tab-btn" id="tabPersonalRecoveryBtn" onclick="openTab('personalRecovery', this)" style="display:none;">💵 Personal Recovery</button>
+            <button class="tab-btn" id="tabPersonalRecoveryBtn" onclick="openTab('personalRecovery', this)">💵 Personal Recovery</button>
         </div>
 
         <!-- ISOLATED PERSONAL BOOKER RECOVERY: separate Firebase branch; never writes official ledger -->
@@ -3909,6 +3927,7 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
             db.ref('.info/connected').on('value', snap => {
                 firebaseIsConnected = snap.val() === true;
                 if (!firebaseIsConnected) firebaseDisconnectedSince = Date.now();
+                else setTimeout(() => { try { if (typeof syncPendingTransactionsSafely === 'function') syncPendingTransactionsSafely(); } catch (_) {} }, 600);
             });
         } catch (e) {}
         function ensureFirebaseConnected(force) {
@@ -4171,6 +4190,9 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
 
 
+
+
+
 </body></html>`;
 
 
@@ -4202,14 +4224,78 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
         }
         function safeLocalRemove(key) { try { localStorage.removeItem(key); } catch (e) {} }
 
+        const LOCAL_TX_PENDING_KEY = 'alqadir_transactions_pending_sync_v1';
+        const LOCAL_TX_SYNC_STATUS_KEY = 'alqadir_transactions_sync_status_v1';
+        const LOCAL_TX_BASELINE_KEY = 'alqadir_transactions_cloud_baseline_v1';
+        function transactionSignature(t) {
+            const norm = v => String(v ?? '').trim().toUpperCase().replace(/\s+/g, ' ');
+            return [normalizeDate(t.date || ''), norm(t.booker), norm(t.shop), norm(t.ref),
+                Number(t.credit || 0), Number(t.recovery || 0), norm(t.editedBy)].join('|');
+        }
+        function ensureTransactionIds(list) {
+            return (Array.isArray(list) ? list : []).map(t => {
+                if (!t || t._localTxId) return t;
+                return {...t, _localTxId: 'tx_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,10)};
+            });
+        }
         function normalizeLoadedTransactions(list) {
-            return (Array.isArray(list) ? list : Object.values(list || {}))
+            const clean = (Array.isArray(list) ? list : Object.values(list || {}))
                 .filter(t => t && t.shop && t.shop.toString().trim() !== '' &&
                     t.shop.toString().toUpperCase() !== 'UNDEFINED' &&
                     t.shop.toString().toUpperCase() !== 'UNKNOWN')
                 .map(t => ({...t, date: t.date ? normalizeDate(t.date) : t.date}));
+            return ensureTransactionIds(clean);
         }
-
+        function mergeTransactionSnapshots(cloudList, localList) {
+            const cloud = normalizeLoadedTransactions(cloudList || []);
+            const local = normalizeLoadedTransactions(localList || []);
+            const baseline = normalizeLoadedTransactions(safeLocalGet(LOCAL_TX_BASELINE_KEY) || []);
+            // Deletion protection: if a record existed in the last verified cloud baseline
+            // but is absent locally, treat it as an intentional local deletion. Keep any
+            // cloud records that arrived after the baseline (remote additions).
+            const localCounts = new Map(); local.forEach(t => { const sig=transactionSignature(t); localCounts.set(sig,(localCounts.get(sig)||0)+1); });
+            const baseCounts = new Map(); baseline.forEach(t => { const sig=transactionSignature(t); baseCounts.set(sig,(baseCounts.get(sig)||0)+1); });
+            const filteredCloud = cloud.filter(t => {
+                const sig=transactionSignature(t), base=baseCounts.get(sig)||0;
+                if (base>0) { baseCounts.set(sig,base-1); const lc=localCounts.get(sig)||0; if(lc>0){localCounts.set(sig,lc-1);return true;} return false; }
+                return true; // remote/cloud additions not present in baseline are preserved
+            });
+            const merged = filteredCloud.slice();
+            const ids = new Set(merged.map(t => t._localTxId).filter(Boolean));
+            const signatures = new Map();
+            merged.forEach(t => { const sig = transactionSignature(t); signatures.set(sig, (signatures.get(sig)||0)+1); });
+            local.forEach(t => {
+                const id = t._localTxId;
+                if (id && ids.has(id)) return;
+                const sig = transactionSignature(t);
+                const duplicateCount = signatures.get(sig) || 0;
+                if (duplicateCount > 0) { signatures.set(sig, duplicateCount-1); return; }
+                merged.push(t); if (id) ids.add(id); signatures.set(sig, (signatures.get(sig)||0)+1);
+            });
+            return ensureTransactionIds(merged);
+        }
+        function setTxSyncStatus(status) {
+            try { localStorage.setItem(LOCAL_TX_SYNC_STATUS_KEY, status); } catch (_) {}
+            let badge = document.getElementById('alqadirOfflineStatus');
+            if (!badge) {
+                badge = document.createElement('div'); badge.id = 'alqadirOfflineStatus';
+                badge.style.cssText = 'position:fixed;z-index:99999;right:12px;bottom:12px;padding:7px 11px;border-radius:18px;font:600 11px Arial,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.22);pointer-events:none;';
+                document.body.appendChild(badge);
+            }
+            const online = navigator.onLine !== false && firebaseIsConnected;
+            if (status === 'pending' || !online) {
+                badge.textContent = !navigator.onLine ? 'OFFLINE • SAVED LOCALLY' : 'PENDING SYNC • SAVED LOCALLY';
+                badge.style.background = '#8a4b08'; badge.style.color = '#fff';
+            } else if (status === 'synced') {
+                badge.textContent = 'SYNCED • CLOUD VERIFIED'; badge.style.background = '#176b35'; badge.style.color = '#fff';
+                setTimeout(() => { if (badge && badge.isConnected && badge.textContent === 'SYNCED • CLOUD VERIFIED') badge.style.display = 'none'; }, 3500);
+            } else {
+                badge.textContent = 'ONLINE'; badge.style.background = '#176b35'; badge.style.color = '#fff';
+            }
+            badge.style.display = 'block';
+            const el = document.getElementById('liveDateTimeLabel');
+            if (el) el.title = status === 'pending' ? 'Offline changes saved locally; pending cloud sync' : 'Cloud sync status: ' + status;
+        }
         function safeCloudSet(path, value, localKey) {
             safeLocalSet(localKey, value);
             return db.ref(path).set(value).catch(err => {
@@ -4223,9 +4309,14 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
         db.ref('pos_transactions').once('value', snapshot => {
             const val = snapshot.val();
             const local = safeLocalGet(LOCAL_TX_KEY);
+            const pendingLocal = (() => { try { return localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1'; } catch (_) { return false; } })();
             if (val) {
-                transactions = normalizeLoadedTransactions(val);
+                transactions = pendingLocal && Array.isArray(local)
+                    ? mergeTransactionSnapshots(val, local)
+                    : normalizeLoadedTransactions(val);
                 safeLocalSet(LOCAL_TX_KEY, transactions);
+                if (!pendingLocal) safeLocalSet(LOCAL_TX_BASELINE_KEY, transactions);
+                if (pendingLocal) saveTransactionsToCloud();
             } else if (local && Array.isArray(local) && local.length) {
                 transactions = normalizeLoadedTransactions(local);
                 safeCloudSet('pos_transactions', transactions, LOCAL_TX_KEY).catch(() => {});
@@ -4330,14 +4421,44 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
         let txSaveQueue = Promise.resolve();
         function saveTransactionsToCloud() {
+            transactions = ensureTransactionIds(transactions);
             const snapshot = JSON.parse(JSON.stringify(transactions));
+            // Save locally first. This is the source of truth while disconnected.
             safeLocalSet(LOCAL_TX_KEY, snapshot);
-            txSaveQueue = txSaveQueue.then(() => db.ref('pos_transactions').set(snapshot)).catch(err => {
-                console.error('Transaction cloud save failed:', err);
-                alert('Cloud save failed. Data محفوظ locally; please check internet and try again.');
+            try { localStorage.setItem(LOCAL_TX_PENDING_KEY, '1'); } catch (_) {}
+            setTxSyncStatus('pending');
+            if (navigator.onLine === false || !firebaseIsConnected) return Promise.resolve(false);
+            txSaveQueue = txSaveQueue.then(async () => {
+                try {
+                    const cloudSnap = await db.ref('pos_transactions').once('value');
+                    const merged = mergeTransactionSnapshots(cloudSnap.val() || [], snapshot);
+                    // Cloud write only after merging cloud and local snapshots.
+                    await db.ref('pos_transactions').set(merged);
+                    transactions = merged;
+                    safeLocalSet(LOCAL_TX_KEY, merged);
+                    safeLocalSet(LOCAL_TX_BASELINE_KEY, merged);
+                    try { localStorage.removeItem(LOCAL_TX_PENDING_KEY); } catch (_) {}
+                    setTxSyncStatus('synced');
+                    return true;
+                } catch (err) {
+                    console.error('Transaction cloud sync failed:', err);
+                    setTxSyncStatus('pending');
+                    return false;
+                }
             });
             return txSaveQueue;
         }
+        async function syncPendingTransactionsSafely() {
+            if (!currentUser || navigator.onLine === false || !firebaseIsConnected) return;
+            let pending = false; try { pending = localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1'; } catch (_) {}
+            if (!pending) return;
+            await saveTransactionsToCloud();
+        }
+        window.addEventListener('online', () => {
+            setTimeout(() => { ensureFirebaseConnected(true); syncPendingTransactionsSafely(); }, 500);
+        });
+        window.addEventListener('offline', () => setTxSyncStatus('pending'));
+        try { if (localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1') setTxSyncStatus('pending'); } catch (_) {}
         let userSaveQueue = Promise.resolve();
         function saveUsersToCloud() {
             const snapshot = JSON.parse(JSON.stringify(USERS_DATABASE));
@@ -4540,10 +4661,15 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             const localTx = safeLocalGet(LOCAL_TX_KEY);
             const localUsers = safeLocalGet(LOCAL_USERS_KEY);
 
+            let pendingLocalTx = false; try { pendingLocalTx = localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1'; } catch (_) {}
             if (txVal) {
-                transactions = normalizeLoadedTransactions(txVal);
+                transactions = pendingLocalTx && Array.isArray(localTx)
+                    ? mergeTransactionSnapshots(txVal, localTx)
+                    : normalizeLoadedTransactions(txVal);
                 safeLocalSet(LOCAL_TX_KEY, transactions);
-            } else if (Array.isArray(localTx)) {
+                if (!pendingLocalTx) safeLocalSet(LOCAL_TX_BASELINE_KEY, transactions);
+                if (pendingLocalTx) await saveTransactionsToCloud();
+            } else if (Array.isArray(localTx) && localTx.length) {
                 transactions = normalizeLoadedTransactions(localTx);
             }
             if (usersVal) {
@@ -6696,11 +6822,17 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
         const CA_HIDDEN_LOCAL = 'alqadir_caution_hidden_v1';
         let __cautionHidden = (() => { try { return JSON.parse(localStorage.getItem(CA_HIDDEN_LOCAL) || '{}') || {}; } catch (_) { return {}; } })();
         async function loadCautionHidden() {
+            // Local-first rules: never discard local entries when cloud is empty/stale/unreachable.
+            const localRules = (() => { try { return JSON.parse(localStorage.getItem(CA_HIDDEN_LOCAL) || '{}') || {}; } catch (_) { return {}; } })();
             try {
                 const snap = await Promise.race([db.ref('pos_caution_hidden').once('value'), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 6000))]);
-                __cautionHidden = (snap && snap.val ? snap.val() : null) || {};
+                const cloudRules = (snap && snap.val ? snap.val() : null) || {};
+                __cautionHidden = { ...localRules, ...cloudRules };
+                // Keep merged rules in local safety storage. Cloud entries win on matching key.
                 try { localStorage.setItem(CA_HIDDEN_LOCAL, JSON.stringify(__cautionHidden)); } catch (_) {}
-            } catch (_) {}
+            } catch (_) {
+                __cautionHidden = localRules;
+            }
             return __cautionHidden;
         }
         function isCautionHidden(shop) { return !!__cautionHidden[presenceKey(shop)]; }
@@ -8595,5 +8727,23 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
   }
 }
 </style>
+<script id="alqadir-offline-registration">
+(function(){
+  if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
+  window.addEventListener('load', function(){ navigator.serviceWorker.register('./sw.js').catch(function(e){ console.warn('Offline shell cache registration failed',e); }); });
+})();
+</script>
+<script id="targeted-report-print-hooks">
+(function(){
+  function setPrintScope(){ document.body.classList.add('alqadir-print-active'); }
+  function clearPrintScope(){ document.body.classList.remove('alqadir-print-active'); }
+  window.addEventListener('beforeprint', setPrintScope);
+  window.addEventListener('afterprint', clearPrintScope);
+  document.addEventListener('click', function(ev){
+    var btn = ev.target && ev.target.closest ? ev.target.closest('button[onclick*="window.print"]') : null;
+    if(btn) setPrintScope();
+  }, true);
+})();
+</script>
 </body>
 </html>
