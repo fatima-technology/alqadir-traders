@@ -1,5 +1,5 @@
 /* Al Qadir Traders offline app-shell cache. Install/update while online first. */
-const CACHE_NAME = 'alqadir-ledger-shell-v1';
+const CACHE_NAME = 'alqadir-ledger-shell-v2';
 const SHELL_URLS = ['./', './index.html'];
 const CDN_URLS = [
   'https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js',
@@ -27,15 +27,18 @@ self.addEventListener('fetch', event => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin === self.location.origin) {
+    /* Network-first: online ho to hamesha naya version, offline ho to cache.
+       Pehle cache-first tha, is liye update device tak pohanchta hi nahi tha
+       aur purana sync code chalta rehta tha. */
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(req);
-      if (cached) return cached;
       try {
         const response = await fetch(req);
         if (response && response.ok) cache.put(req, response.clone()).catch(() => {});
         return response;
       } catch (err) {
+        const cached = await cache.match(req);
+        if (cached) return cached;
         const shell = await cache.match('./index.html') || await cache.match('./');
         if (shell && (req.mode === 'navigate' || req.destination === 'document')) return shell;
         throw err;

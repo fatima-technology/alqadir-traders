@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en" dir="ltr">
 <head>
-    <meta charset="UTF-8">
+    <meta charset="UTF-8"><!--AQ_BUILD:2026-12-12.1 sync-delete-fix-->
     <script id="file-health-check">
     /* Agar file upload/copy me adhoori ya kharab ho jaye to laal warning dikhao (warna login/aankh chupchaap band ho jate hain) */
     (function(){
@@ -3858,11 +3858,25 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
         function refreshCloudAfterMobileResume() {
             if (!currentUser || typeof db === 'undefined') return;
             try { db.goOnline(); } catch (e) {}
-            db.ref('pos_transactions').once('value').then(snapshot => {
+            Promise.all([
+                db.ref('pos_transactions').once('value'),
+                fetchCloudTxTombstones()
+            ]).then(([snapshot, tombstones]) => {
                 const val=snapshot.val();
                 if(val){
-                    transactions=normalizeLoadedTransactions(val);
+                    /* Pending local tabdeeli (maslan offline delete) ho to cloud
+                       ki purani copy se overwrite mat karo — merge karo aur
+                       phir cloud par bhejo. Warna delete ki hui entry app
+                       dobara khulte hi wapis aa jati thi. */
+                    const localTx=safeLocalGet(LOCAL_TX_KEY);
+                    let pendingLocalTx=false;
+                    try { pendingLocalTx = localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1'; } catch (_) {}
+                    transactions = pendingLocalTx && Array.isArray(localTx)
+                        ? mergeTransactionSnapshots(val, localTx, tombstones)
+                        : filterDeletedTransactions(normalizeLoadedTransactions(val), tombstones);
                     safeLocalSet(LOCAL_TX_KEY,transactions);
+                    if(!pendingLocalTx) safeLocalSet(LOCAL_TX_BASELINE_KEY,transactions);
+                    if(pendingLocalTx && typeof saveTransactionsToCloud === 'function') saveTransactionsToCloud();
                     populateShopDropdowns();
                     populateEntryBookersDropdown();
                     if(currentUser) applyUserPermissions();
@@ -4227,15 +4241,139 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
         const LOCAL_TX_PENDING_KEY = 'alqadir_transactions_pending_sync_v1';
         const LOCAL_TX_SYNC_STATUS_KEY = 'alqadir_transactions_sync_status_v1';
         const LOCAL_TX_BASELINE_KEY = 'alqadir_transactions_cloud_baseline_v1';
+        const LOCAL_TX_DELETED_KEY = 'alqadir_transactions_deleted_v1';
+        const TX_DELETED_PATH = 'pos_transactions_deleted';
+        const TX_TOMBSTONE_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+
+        /* DELETE RECORD (tombstone): entry delete karne par us ki id + pehchan
+           (signature) yahan likhi jati hai aur Firebase par bhi jati hai.
+           Is ke baghair merge ko pata hi nahi chalta ke cloud wali entry
+           delete hui thi ya doosri device se nayi aayi hai — aur delete ki
+           hui entry wapis aa jati thi. */
+        function txSigHash(sig) {
+            let h = 5381;
+            const s = String(sig || '');
+            for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+            return h.toString(36);
+        }
+        function txDeletedKey(tomb) {
+            if (tomb && tomb.id) return String(tomb.id).replace(/[.#$[\]/]/g, '_');
+            return 'sig_' + txSigHash(tomb && tomb.sig);
+        }
+        function normalizeTxTombstones(raw) {
+            const out = {};
+            const now = Date.now();
+            const list = Array.isArray(raw) ? raw : Object.values(raw || {});
+            list.forEach(x => {
+                if (!x || typeof x !== 'object') return;
+                const at = Number(x.at) || 0;
+                if (at && now - at > TX_TOMBSTONE_MAX_AGE_MS) return;
+                const tomb = { id: x.id ? String(x.id) : '', sig: x.sig ? String(x.sig) : '', at: at || now };
+                if (!tomb.id && !tomb.sig) return;
+                const key = txDeletedKey(tomb);
+                if (!out[key] || out[key].at < tomb.at) out[key] = tomb;
+            });
+            return out;
+        }
+        function loadLocalTxTombstones() {
+            return normalizeTxTombstones(safeLocalGet(LOCAL_TX_DELETED_KEY) || {});
+        }
+        function saveLocalTxTombstones(map) {
+            safeLocalSet(LOCAL_TX_DELETED_KEY, normalizeTxTombstones(map));
+        }
+        function mergeTxTombstones(a, b) {
+            return normalizeTxTombstones([
+                ...Object.values(normalizeTxTombstones(a)),
+                ...Object.values(normalizeTxTombstones(b))
+            ]);
+        }
+        function recordTxDeletions(list) {
+            const map = loadLocalTxTombstones();
+            const now = Date.now();
+            (Array.isArray(list) ? list : []).forEach(t => {
+                if (!t) return;
+                const tomb = {
+                    id: t._localTxId ? String(t._localTxId) : '',
+                    sig: transactionSignature(t),
+                    at: now
+                };
+                map[txDeletedKey(tomb)] = tomb;
+            });
+            saveLocalTxTombstones(map);
+            return map;
+        }
+        async function fetchCloudTxTombstones() {
+            try {
+                const snap = await db.ref(TX_DELETED_PATH).once('value');
+                const merged = mergeTxTombstones(loadLocalTxTombstones(), snap.val() || {});
+                saveLocalTxTombstones(merged);
+                return merged;
+            } catch (e) {
+                console.warn('Deleted-entry record load failed:', e);
+                return loadLocalTxTombstones();
+            }
+        }
+        function txTombstoneById(tombstones) {
+            const byId = new Map();
+            Object.values(normalizeTxTombstones(tombstones)).forEach(tomb => {
+                if (tomb.id) byId.set(tomb.id, tomb);
+            });
+            return byId;
+        }
+        function isTxIdDeleted(t, byId) {
+            if (!t || !t._localTxId) return false;
+            const tomb = byId.get(String(t._localTxId));
+            if (!tomb) return false;
+            /* Delete ke BAAD edit/re-add hui entry (naya _updatedAt) zinda rahegi */
+            return !(Number(t._updatedAt) > tomb.at);
+        }
+        function removeIdDeletedTransactions(list, tombstones) {
+            const byId = txTombstoneById(tombstones);
+            if (!byId.size) return Array.isArray(list) ? list : [];
+            return (Array.isArray(list) ? list : []).filter(t => !isTxIdDeleted(t, byId));
+        }
+        /* Cloud wali list se delete shuda entries nikalo: pehle id se, phir
+           signature se (purani entries jin ki id har device par alag banti
+           thi). Signature se utni hi niklengi jitni delete hui thin, taake
+           bilkul aik jaisi doosri entry bach jaye. */
+        function filterDeletedTransactions(list, tombstones) {
+            const tombs = Object.values(normalizeTxTombstones(tombstones));
+            if (!tombs.length) return Array.isArray(list) ? list : [];
+            const byId = txTombstoneById(tombstones);
+            const sigAllowance = new Map();
+            const sigLatestAt = new Map();
+            tombs.forEach(tomb => {
+                if (!tomb.sig) return;
+                sigAllowance.set(tomb.sig, (sigAllowance.get(tomb.sig) || 0) + 1);
+                sigLatestAt.set(tomb.sig, Math.max(sigLatestAt.get(tomb.sig) || 0, tomb.at));
+            });
+            const afterId = (Array.isArray(list) ? list : []).filter(t => {
+                if (!isTxIdDeleted(t, byId)) return true;
+                const sig = transactionSignature(t);
+                if (sigAllowance.get(sig) > 0) sigAllowance.set(sig, sigAllowance.get(sig) - 1);
+                return false;
+            });
+            return afterId.filter(t => {
+                const sig = transactionSignature(t);
+                const left = sigAllowance.get(sig) || 0;
+                if (left <= 0) return true;
+                if (Number(t._updatedAt) > (sigLatestAt.get(sig) || 0)) return true;
+                sigAllowance.set(sig, left - 1);
+                return false;
+            });
+        }
         function transactionSignature(t) {
             const norm = v => String(v ?? '').trim().toUpperCase().replace(/\s+/g, ' ');
             return [normalizeDate(t.date || ''), norm(t.booker), norm(t.shop), norm(t.ref),
                 Number(t.credit || 0), Number(t.recovery || 0), norm(t.editedBy)].join('|');
         }
+        function newTransactionId() {
+            return 'tx_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+        }
         function ensureTransactionIds(list) {
             return (Array.isArray(list) ? list : []).map(t => {
                 if (!t || t._localTxId) return t;
-                return {...t, _localTxId: 'tx_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,10)};
+                return {...t, _localTxId: newTransactionId()};
             });
         }
         function normalizeLoadedTransactions(list) {
@@ -4246,10 +4384,15 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 .map(t => ({...t, date: t.date ? normalizeDate(t.date) : t.date}));
             return ensureTransactionIds(clean);
         }
-        function mergeTransactionSnapshots(cloudList, localList) {
-            const cloud = normalizeLoadedTransactions(cloudList || []);
-            const local = normalizeLoadedTransactions(localList || []);
+        function mergeTransactionSnapshots(cloudList, localList, tombstonesArg) {
+            const tombstones = tombstonesArg
+                ? mergeTxTombstones(loadLocalTxTombstones(), tombstonesArg)
+                : loadLocalTxTombstones();
+            const cloud = filterDeletedTransactions(normalizeLoadedTransactions(cloudList || []), tombstones);
+            const local = removeIdDeletedTransactions(normalizeLoadedTransactions(localList || []), tombstones);
             const baseline = normalizeLoadedTransactions(safeLocalGet(LOCAL_TX_BASELINE_KEY) || []);
+            const baselineSigById = new Map();
+            baseline.forEach(t => { if (t._localTxId) baselineSigById.set(String(t._localTxId), transactionSignature(t)); });
             // Deletion protection: if a record existed in the last verified cloud baseline
             // but is absent locally, treat it as an intentional local deletion. Keep any
             // cloud records that arrived after the baseline (remote additions).
@@ -4261,16 +4404,48 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 return true; // remote/cloud additions not present in baseline are preserved
             });
             const merged = filteredCloud.slice();
-            const ids = new Set(merged.map(t => t._localTxId).filter(Boolean));
+            const indexById = new Map();
+            merged.forEach((t, i) => { if (t._localTxId) indexById.set(String(t._localTxId), i); });
             const signatures = new Map();
             merged.forEach(t => { const sig = transactionSignature(t); signatures.set(sig, (signatures.get(sig)||0)+1); });
             local.forEach(t => {
-                const id = t._localTxId;
-                if (id && ids.has(id)) return;
+                const id = t._localTxId ? String(t._localTxId) : '';
+                if (id && indexById.has(id)) {
+                    /* Wohi entry dono taraf hai. Agar is device par edit hui hai
+                       to edit shuda version jeetay, warna cloud wali. Pehle
+                       cloud hamesha jeet-ti thi, is liye edit bhi wapis purani
+                       ho sakti thi. */
+                    const idx = indexById.get(id);
+                    const cloudT = merged[idx];
+                    const localSig = transactionSignature(t);
+                    const cloudSig = transactionSignature(cloudT);
+                    if (localSig !== cloudSig) {
+                        const localAt = Number(t._updatedAt) || 0;
+                        const cloudAt = Number(cloudT._updatedAt) || 0;
+                        let localWins;
+                        if (localAt || cloudAt) localWins = localAt > cloudAt;
+                        else {
+                            const baseSig = baselineSigById.get(id);
+                            localWins = !!baseSig && cloudSig === baseSig && localSig !== baseSig;
+                        }
+                        if (localWins) {
+                            signatures.set(cloudSig, Math.max(0, (signatures.get(cloudSig) || 0) - 1));
+                            signatures.set(localSig, (signatures.get(localSig) || 0) + 1);
+                            merged[idx] = t;
+                        }
+                    }
+                    return;
+                }
                 const sig = transactionSignature(t);
                 const duplicateCount = signatures.get(sig) || 0;
-                if (duplicateCount > 0) { signatures.set(sig, duplicateCount-1); return; }
-                merged.push(t); if (id) ids.add(id); signatures.set(sig, (signatures.get(sig)||0)+1);
+                /* _updatedAt wali entry is device par bani/edit hui hai aur
+                   id cloud wali se alag hai — ye nayi entry hai, duplicate
+                   nahi, chahe rakam/date/ref pehle wali jaisay hi hon
+                   (maslan dobara settle adjustment). Baghair time wali
+                   purani copy duplicate hi samjhi jayegi. */
+                if (duplicateCount > 0 && !Number(t._updatedAt)) { signatures.set(sig, duplicateCount-1); return; }
+                if (id) indexById.set(id, merged.length);
+                merged.push(t); signatures.set(sig, (signatures.get(sig)||0)+1);
             });
             return ensureTransactionIds(merged);
         }
@@ -4306,14 +4481,17 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
         }
 
         /* FIREBASE TRANSACTIONS */
-        db.ref('pos_transactions').once('value', snapshot => {
+        Promise.all([
+            db.ref('pos_transactions').once('value'),
+            fetchCloudTxTombstones()
+        ]).then(([snapshot, tombstones]) => {
             const val = snapshot.val();
             const local = safeLocalGet(LOCAL_TX_KEY);
             const pendingLocal = (() => { try { return localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1'; } catch (_) { return false; } })();
             if (val) {
                 transactions = pendingLocal && Array.isArray(local)
-                    ? mergeTransactionSnapshots(val, local)
-                    : normalizeLoadedTransactions(val);
+                    ? mergeTransactionSnapshots(val, local, tombstones)
+                    : filterDeletedTransactions(normalizeLoadedTransactions(val), tombstones);
                 safeLocalSet(LOCAL_TX_KEY, transactions);
                 if (!pendingLocal) safeLocalSet(LOCAL_TX_BASELINE_KEY, transactions);
                 if (pendingLocal) saveTransactionsToCloud();
@@ -4420,8 +4598,10 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
         }
 
         let txSaveQueue = Promise.resolve();
+        let txSaveVersion = 0;
         function saveTransactionsToCloud() {
             transactions = ensureTransactionIds(transactions);
+            const mySaveVersion = ++txSaveVersion;
             const snapshot = JSON.parse(JSON.stringify(transactions));
             // Save locally first. This is the source of truth while disconnected.
             safeLocalSet(LOCAL_TX_KEY, snapshot);
@@ -4430,15 +4610,34 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             if (navigator.onLine === false || !firebaseIsConnected) return Promise.resolve(false);
             txSaveQueue = txSaveQueue.then(async () => {
                 try {
-                    const cloudSnap = await db.ref('pos_transactions').once('value');
-                    const merged = mergeTransactionSnapshots(cloudSnap.val() || [], snapshot);
+                    const [cloudSnap, cloudTombstones] = await Promise.all([
+                        db.ref('pos_transactions').once('value'),
+                        fetchCloudTxTombstones()
+                    ]);
+                    const merged = mergeTransactionSnapshots(cloudSnap.val() || [], snapshot, cloudTombstones);
+                    /* Delete record pehle cloud par bhejo. Agar ye na jaye to
+                       bhi transactions save rokna nahi — is device ka delete
+                       cloud transactions se to hat jayega, sirf purani device
+                       se wapis anay ka khatra reh jayega. */
+                    const tombstones = loadLocalTxTombstones();
+                    try {
+                        await db.ref(TX_DELETED_PATH).set(Object.keys(tombstones).length ? tombstones : null);
+                    } catch (tombErr) {
+                        console.warn('Deleted-entry record cloud save failed:', tombErr);
+                    }
                     // Cloud write only after merging cloud and local snapshots.
                     await db.ref('pos_transactions').set(merged);
-                    transactions = merged;
-                    safeLocalSet(LOCAL_TX_KEY, merged);
                     safeLocalSet(LOCAL_TX_BASELINE_KEY, merged);
-                    try { localStorage.removeItem(LOCAL_TX_PENDING_KEY); } catch (_) {}
-                    setTxSyncStatus('synced');
+                    if (mySaveVersion === txSaveVersion) {
+                        transactions = merged;
+                        safeLocalSet(LOCAL_TX_KEY, merged);
+                        try { localStorage.removeItem(LOCAL_TX_PENDING_KEY); } catch (_) {}
+                        setTxSyncStatus('synced');
+                    }
+                    /* Warna nayi tabdeeli peeche queue mein hai — us ki save
+                       cloud se dobara merge karke aakhir mein sab mila degi.
+                       Yahan purana merged memory par likhna nayi settle/
+                       delete ko ura deta tha. */
                     return true;
                 } catch (err) {
                     console.error('Transaction cloud sync failed:', err);
@@ -4651,7 +4850,8 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             const results = await Promise.all([
                 db.ref('pos_transactions').once('value'),
                 db.ref('pos_users_db').once('value'),
-                db.ref('pos_booker_filter_setting').once('value')
+                db.ref('pos_booker_filter_setting').once('value'),
+                fetchCloudTxTombstones()
             ]);
 
             const txVal = results[0].val();
@@ -4664,8 +4864,8 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             let pendingLocalTx = false; try { pendingLocalTx = localStorage.getItem(LOCAL_TX_PENDING_KEY) === '1'; } catch (_) {}
             if (txVal) {
                 transactions = pendingLocalTx && Array.isArray(localTx)
-                    ? mergeTransactionSnapshots(txVal, localTx)
-                    : normalizeLoadedTransactions(txVal);
+                    ? mergeTransactionSnapshots(txVal, localTx, results[3])
+                    : filterDeletedTransactions(normalizeLoadedTransactions(txVal), results[3]);
                 safeLocalSet(LOCAL_TX_KEY, transactions);
                 if (!pendingLocalTx) safeLocalSet(LOCAL_TX_BASELINE_KEY, transactions);
                 if (pendingLocalTx) await saveTransactionsToCloud();
@@ -5271,7 +5471,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                     t.booker = toBooker.toUpperCase();
                     t.editedBy = currentUser ? currentUser.username : 'Admin';
                     t.editReason = `Bulk route transfer: ${fromBooker} -> ${toBooker}`;
-                    t.lastEditedAt = now;
+                    t.lastEditedAt = now; t._updatedAt = Date.now();
                 }
             });
 
@@ -5934,7 +6134,9 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 ref: ref,
                 credit: isExcess ? adjustmentAmount : 0,
                 recovery: isExcess ? 0 : adjustmentAmount,
-                editedBy: currentUser.username || 'Admin'
+                editedBy: currentUser.username || 'Admin',
+                _localTxId: newTransactionId(),
+                _updatedAt: Date.now()
             });
             saveTransactionsToCloud();
             recordUserActivity(isExcess ? 'Credit' : 'Recovery', `${isExcess ? 'Excess amount adjusted' : 'Small balance adjusted'}: ${safeShop} Rs. ${adjustmentAmount}`);
@@ -6489,7 +6691,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                     t.booker=correct;
                     t.editedBy=currentUser?currentUser.username:'Admin';
                     t.editReason=`Booker name correction: ${wrong} -> ${correct}`;
-                    t.lastEditedAt=now;
+                    t.lastEditedAt=now; t._updatedAt=Date.now();
                 }
             });
             saveTransactionsToCloud();
@@ -7396,6 +7598,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 return;
             }
             if (!confirm(`Delete shop "${shopName}" and all ${shopTx.length} related entries permanently?\n\nThis cannot be undone unless you have a backup.`)) return;
+            recordTxDeletions(shopTx);
             transactions = transactions.filter(t => cleanStr(t.shop) !== cleanStr(shopName));
             saveTransactionsToCloud();
             closeEditShopModal();
@@ -7425,7 +7628,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                     t.booker = targetBooker.toUpperCase();
                     t.editedBy = currentUser ? currentUser.username : 'Admin';
                     t.editReason = reason;
-                    t.lastEditedAt = now;
+                    t.lastEditedAt = now; t._updatedAt = Date.now();
                 }
             });
             saveTransactionsToCloud();
@@ -7481,7 +7684,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                         t.booker = newBooker.toUpperCase();
                         t.editedBy = currentUser ? currentUser.username : 'Admin';
                         if (reason) t.editReason = reason;
-                        t.lastEditedAt = now;
+                        t.lastEditedAt = now; t._updatedAt = Date.now();
                     }
                 });
 
@@ -7515,7 +7718,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                     t.booker = newBooker.toUpperCase();
                     t.editedBy = currentUser ? currentUser.username : 'Admin';
                     if (reason) t.editReason = reason;
-                    t.lastEditedAt = now;
+                    t.lastEditedAt = now; t._updatedAt = Date.now();
                 }
             });
 
@@ -7653,10 +7856,16 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 ref: ref,
                 credit: credit,
                 recovery: recovery,
-                editedBy: currentUser ? currentUser.username : 'Admin'
+                editedBy: currentUser ? currentUser.username : 'Admin',
+                _updatedAt: Date.now()
             };
 
             const editIdx = parseInt(document.getElementById('editIndex').value, 10);
+            if (editIdx >= 0 && transactions[editIdx] && transactions[editIdx]._localTxId) {
+                /* Edit par wohi id rakho, warna system isay nayi entry aur
+                   purani ko delete samajhta hai aur duplicate ban sakta hai. */
+                newTx._localTxId = transactions[editIdx]._localTxId;
+            }
             if (editIdx >= 0) transactions[editIdx] = newTx;
             else transactions.push(newTx);
 
@@ -7711,6 +7920,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
             if (!confirm(`Delete ${indexes.length} selected entr${indexes.length === 1 ? 'y' : 'ies'} permanently?`)) return;
 
+            recordTxDeletions(indexes.map(index => transactions[index]));
             // Delete from highest index to lowest so original transaction indexes stay correct.
             indexes.sort((a, b) => b - a);
             indexes.forEach(index => transactions.splice(index, 1));
@@ -8122,6 +8332,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
         function deleteTransaction(index) {
             if (confirm("Delete this entry permanently?")) {
+                recordTxDeletions([transactions[index]]);
                 transactions.splice(index, 1);
                 saveTransactionsToCloud();
                 renderTransactions();
@@ -8730,7 +8941,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 <script id="alqadir-offline-registration">
 (function(){
   if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
-  window.addEventListener('load', function(){ navigator.serviceWorker.register('./sw.js').catch(function(e){ console.warn('Offline shell cache registration failed',e); }); });
+  window.addEventListener('load', function(){ navigator.serviceWorker.register('./sw.js').then(function(reg){ if (reg && reg.update) reg.update().catch(function(){}); }).catch(function(e){ console.warn('Offline shell cache registration failed',e); }); });
 })();
 </script>
 <script id="targeted-report-print-hooks">
