@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en" dir="ltr">
 <head>
-    <meta charset="UTF-8"><!--AQ_BUILD:2026-12-12.1 sync-delete-fix-->
+    <meta charset="UTF-8"><!--AQ_BUILD:2026-12-12.2 sync-speed-fix-->
     <script id="file-health-check">
     /* Agar file upload/copy me adhoori ya kharab ho jaye to laal warning dikhao (warna login/aankh chupchaap band ho jate hain) */
     (function(){
@@ -2484,7 +2484,7 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
             <button class="btn-login" onclick="attemptLogin()">Sign In To Ledger</button>
             <div id="loginErrorMessage" class="login-error-message" role="alert"></div>
             <div class="dev-footer-credits">
-                Developed & Designed by <strong>ADNAN</strong> | Lead Software Developer<br><span style="font-size:10px;opacity:.6;letter-spacing:1px;">VERSION v03.11.2026-D</span>
+                Developed & Designed by <strong>ADNAN</strong> | Lead Software Developer<br><span style="font-size:10px;opacity:.6;letter-spacing:1px;">Build 2026-12-12.2</span>
             </div>
         </div>
     </div>
@@ -2601,7 +2601,7 @@ html.zoom-btn-dragging, html.zoom-btn-dragging body{ overscroll-behavior:none !i
           <button type="button" class="admin-only" onclick="drawerGo('companyProfile')">🏢 <span>Company Profile</span><b>›</b></button>
           <button type="button" onclick="toggleDayNightTheme()">☼ <span>Day / Night Theme</span></button>
           <button type="button" onclick="logout()" class="drawer-logout">⇥ <span>Logout</span></button>
-          <div class="drawer-footer">Al Qadir Traders<br><small>Version 1.0.0</small></div>
+          <div class="drawer-footer">Al Qadir Traders<br><small>Build 2026-12-12.2</small></div>
         </aside>
 
         <!-- TABS NAV -->
@@ -4302,10 +4302,40 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             saveLocalTxTombstones(map);
             return map;
         }
+        /* Delete-record chhota hai, is liye listener se cache rakho: har save
+           par cloud se dobara parhne ki zaroorat nahi, sync tez rahega. */
+        let txTombstoneCloudCache = null;
+        let txTombstoneCloudHash = '';
+        let txTombstoneListenerStarted = false;
+        function txTombstoneHash(map) {
+            const m = normalizeTxTombstones(map);
+            return Object.keys(m).sort().map(k => k + ':' + m[k].at).join('|');
+        }
+        function startTxTombstoneListener() {
+            if (txTombstoneListenerStarted) return;
+            try {
+                const ref = db.ref(TX_DELETED_PATH);
+                if (!ref || typeof ref.on !== 'function') return;
+                txTombstoneListenerStarted = true;
+                ref.on('value', snap => {
+                    txTombstoneCloudCache = (snap && snap.val()) || {};
+                    txTombstoneCloudHash = txTombstoneHash(txTombstoneCloudCache);
+                    saveLocalTxTombstones(mergeTxTombstones(loadLocalTxTombstones(), txTombstoneCloudCache));
+                }, e => console.warn('Deleted-entry record listener failed:', e));
+            } catch (e) { console.warn('Deleted-entry record listener failed:', e); }
+        }
         async function fetchCloudTxTombstones() {
+            startTxTombstoneListener();
+            if (txTombstoneCloudCache !== null) {
+                const merged = mergeTxTombstones(loadLocalTxTombstones(), txTombstoneCloudCache);
+                saveLocalTxTombstones(merged);
+                return merged;
+            }
             try {
                 const snap = await db.ref(TX_DELETED_PATH).once('value');
-                const merged = mergeTxTombstones(loadLocalTxTombstones(), snap.val() || {});
+                txTombstoneCloudCache = snap.val() || {};
+                txTombstoneCloudHash = txTombstoneHash(txTombstoneCloudCache);
+                const merged = mergeTxTombstones(loadLocalTxTombstones(), txTombstoneCloudCache);
                 saveLocalTxTombstones(merged);
                 return merged;
             } catch (e) {
@@ -4599,6 +4629,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
         let txSaveQueue = Promise.resolve();
         let txSaveVersion = 0;
+        let txSaveQueuedVersion = 0;
         function saveTransactionsToCloud() {
             transactions = ensureTransactionIds(transactions);
             const mySaveVersion = ++txSaveVersion;
@@ -4608,7 +4639,13 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             try { localStorage.setItem(LOCAL_TX_PENDING_KEY, '1'); } catch (_) {}
             setTxSyncStatus('pending');
             if (navigator.onLine === false || !firebaseIsConnected) return Promise.resolve(false);
+            txSaveQueuedVersion = mySaveVersion;
             txSaveQueue = txSaveQueue.then(async () => {
+                /* Is ke baad nayi save queue mein hai to ye wali skip kar do:
+                   nayi save ka snapshot saari tabdeeliyan samait hai. Har
+                   chhoti tabdeeli par poora data cloud se parhna/likhna hi
+                   sync ko slow karta tha aur purana data wapis lata tha. */
+                if (mySaveVersion < txSaveQueuedVersion) return true;
                 try {
                     const [cloudSnap, cloudTombstones] = await Promise.all([
                         db.ref('pos_transactions').once('value'),
@@ -4620,19 +4657,32 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                        cloud transactions se to hat jayega, sirf purani device
                        se wapis anay ka khatra reh jayega. */
                     const tombstones = loadLocalTxTombstones();
-                    try {
-                        await db.ref(TX_DELETED_PATH).set(Object.keys(tombstones).length ? tombstones : null);
-                    } catch (tombErr) {
-                        console.warn('Deleted-entry record cloud save failed:', tombErr);
+                    /* Delete-record sirf tab bhejo jab badla ho — har save par
+                       extra cloud trip sync ko slow karti thi. */
+                    if (txTombstoneHash(tombstones) !== txTombstoneCloudHash) {
+                        try {
+                            await db.ref(TX_DELETED_PATH).set(Object.keys(tombstones).length ? tombstones : null);
+                            txTombstoneCloudCache = tombstones;
+                            txTombstoneCloudHash = txTombstoneHash(tombstones);
+                        } catch (tombErr) {
+                            console.warn('Deleted-entry record cloud save failed:', tombErr);
+                        }
                     }
                     // Cloud write only after merging cloud and local snapshots.
                     await db.ref('pos_transactions').set(merged);
                     safeLocalSet(LOCAL_TX_BASELINE_KEY, merged);
                     if (mySaveVersion === txSaveVersion) {
+                        const mergedChanged = merged.length !== snapshot.length ||
+                            merged.some((t, i) => !snapshot[i] ||
+                                String(t._localTxId || '') !== String(snapshot[i]._localTxId || '') ||
+                                transactionSignature(t) !== transactionSignature(snapshot[i]));
                         transactions = merged;
                         safeLocalSet(LOCAL_TX_KEY, merged);
                         try { localStorage.removeItem(LOCAL_TX_PENDING_KEY); } catch (_) {}
                         setTxSyncStatus('synced');
+                        if (mergedChanged && typeof refreshCurrentTab === 'function') {
+                            try { refreshCurrentTab(); } catch (_) {}
+                        }
                     }
                     /* Warna nayi tabdeeli peeche queue mein hai — us ki save
                        cloud se dobara merge karke aakhir mein sab mila degi.
@@ -6786,10 +6836,11 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 totalCredit += credit;
                 totalRecovery += recovery;
                 if (rowIndex >= displayLimit) return;
+                const safeTxId = String(t._localTxId || '').replace(/[^A-Za-z0-9_-]/g, '');
 
                 rows.push(`
                     <tr>
-                        <td class="no-print text-center"><input type="checkbox" class="entry-cb" value="${originalIndex}" onchange="updateEntrySelectAllState()"></td>
+                        <td class="no-print text-center"><input type="checkbox" class="entry-cb" value="${safeTxId}" data-index="${originalIndex}" onchange="updateEntrySelectAllState()"></td>
                         <td class="text-center">${sno++}</td>
                         <td class="text-center">${t.date}</td>
                         <td class="text-left">${t.booker}</td>
@@ -6799,8 +6850,8 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                         <td class="text-right">${recovery > 0 ? recovery.toLocaleString() : '-'}</td>
                         <td class="text-center">${t.editedBy || 'System'}</td>
                         <td class="no-print text-center">
-                            <button class="btn-edit" onclick="editTransaction(${originalIndex})">Edit</button>
-                            <button class="btn-delete" onclick="deleteTransaction(${originalIndex})">Delete</button>
+                            <button class="btn-edit" onclick="editTransactionById('${safeTxId}', ${originalIndex})">Edit</button>
+                            <button class="btn-delete" onclick="deleteTransactionById('${safeTxId}', ${originalIndex})">Delete</button>
                         </td>
                     </tr>`);
             });
@@ -7839,6 +7890,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             } catch(err) { console.error('Ledger upload:',err); setLedgerUploadStatus('❌ Ledger read failed: '+(err.message||err)+'. Please use a clearer PDF/photo or check internet connection for the OCR/PDF libraries.'); }
         }
 
+        let editingTxId = '';
         function addTransaction() {
             const date = document.getElementById('entryDate').value.trim();
             const booker = document.getElementById('bookerName').value.trim();
@@ -7860,7 +7912,13 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
                 _updatedAt: Date.now()
             };
 
-            const editIdx = parseInt(document.getElementById('editIndex').value, 10);
+            let editIdx = parseInt(document.getElementById('editIndex').value, 10);
+            if (editIdx >= 0 && editingTxId) {
+                /* Sync ke baad list ka order badal sakta hai, is liye entry
+                   ko number se nahi, us ki id se dhoondo. */
+                const byId = transactions.findIndex(t => t && String(t._localTxId || '') === editingTxId);
+                editIdx = byId >= 0 ? byId : -1;
+            }
             if (editIdx >= 0 && transactions[editIdx] && transactions[editIdx]._localTxId) {
                 /* Edit par wohi id rakho, warna system isay nayi entry aur
                    purani ko delete samajhta hai aur duplicate ban sakta hai. */
@@ -7880,6 +7938,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             document.getElementById('creditVal').value = '';
             document.getElementById('recoveryVal').value = '';
             document.getElementById('editIndex').value = "-1";
+            editingTxId = '';
             document.getElementById('saveBtn').innerText = "Save Entry";
             showLiveShopBalance('');
             renderTransactions();
@@ -7910,7 +7969,7 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             }
 
             const indexes = boxes
-                .map(cb => parseInt(cb.value, 10))
+                .map(cb => txIndexById(cb.value, parseInt(cb.dataset.index, 10)))
                 .filter(i => Number.isInteger(i) && i >= 0 && i < transactions.length);
 
             if (!indexes.length) {
@@ -8312,6 +8371,8 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
 
         function editTransaction(index) {
             const t = transactions[index];
+            if (!t) return;
+            editingTxId = t._localTxId ? String(t._localTxId) : '';
             document.getElementById('editIndex').value = index;
             document.getElementById('entryDate').value = t.date;
             document.getElementById('bookerName').value = t.booker;
@@ -8330,6 +8391,21 @@ body.night-theme .print-date-bar > div{color:#f4f6f8 !important;}
             }
         }
 
+        function txIndexById(id, fallbackIndex) {
+            if (id) {
+                const byId = transactions.findIndex(t => t && String(t._localTxId || '') === String(id));
+                if (byId >= 0) return byId;
+            }
+            return fallbackIndex;
+        }
+        function editTransactionById(id, fallbackIndex) {
+            const index = txIndexById(id, fallbackIndex);
+            if (index >= 0 && transactions[index]) editTransaction(index);
+        }
+        function deleteTransactionById(id, fallbackIndex) {
+            const index = txIndexById(id, fallbackIndex);
+            if (index >= 0 && transactions[index]) deleteTransaction(index);
+        }
         function deleteTransaction(index) {
             if (confirm("Delete this entry permanently?")) {
                 recordTxDeletions([transactions[index]]);
